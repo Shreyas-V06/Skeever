@@ -196,58 +196,66 @@ async def execute_sql(
     }
 
 
-@tool
-async def get_schema() -> dict:
-    """Return the database schema so you can write queries using the correct tables,
-    columns, data types, keys, and relationships.
+_TYPE_ALIASES = {
+    "character varying": "varchar",
+    "character": "char",
+    "timestamp with time zone": "timestamptz",
+    "timestamp without time zone": "timestamp",
+    "double precision": "float8",
+    "integer": "int",
+    "boolean": "bool",
+}
+_MAX_SCHEMA_LINES = 35
 
-    Returns a structured description of the available database schema.
+
+def _short_type(data_type: str, udt_name: str | None = None) -> str:
+    lowered = (data_type or "").lower()
+    if lowered == "user-defined" and udt_name:
+        return udt_name
+    return _TYPE_ALIASES.get(lowered, data_type)
+
+
+@tool
+async def get_schema(schema_name: str = "public") -> dict:
+    """Return a compact database schema summary so you can write queries using
+    the correct tables, columns, data types, keys, and relationships.
+
+    Args:
+        schema_name: Database schema to inspect (default: 'public').
+
+    Returns a concise one-line-per-table schema representation.
     """
+    clean_schema = (schema_name or "public").strip() or "public"
+
     tables_sql = """
-        SELECT table_schema, table_name, table_type
+        SELECT table_name, table_type
         FROM information_schema.tables
-        WHERE table_schema NOT IN ('pg_catalog', 'information_schema')
-        ORDER BY table_schema, table_name;
+        WHERE table_schema = $1
+        ORDER BY table_name;
     """
     columns_sql = """
-        SELECT
-            table_schema,
-            table_name,
-            column_name,
-            data_type,
-            udt_name,
-            is_nullable,
-            column_default,
-            ordinal_position
+        SELECT table_name, column_name, data_type, udt_name, is_nullable
         FROM information_schema.columns
-        WHERE table_schema NOT IN ('pg_catalog', 'information_schema')
-        ORDER BY table_schema, table_name, ordinal_position;
+        WHERE table_schema = $1
+        ORDER BY table_name, ordinal_position;
     """
     keys_sql = """
-        SELECT
-            tc.table_schema,
-            tc.table_name,
-            tc.constraint_type,
-            tc.constraint_name,
-            kcu.column_name
+        SELECT tc.table_name, tc.constraint_type, kcu.column_name
         FROM information_schema.table_constraints AS tc
         JOIN information_schema.key_column_usage AS kcu
             ON tc.constraint_name = kcu.constraint_name
             AND tc.table_schema = kcu.table_schema
             AND tc.table_name = kcu.table_name
         WHERE tc.constraint_type IN ('PRIMARY KEY', 'UNIQUE')
-            AND tc.table_schema NOT IN ('pg_catalog', 'information_schema')
-        ORDER BY tc.table_schema, tc.table_name, tc.constraint_name, kcu.ordinal_position;
+            AND tc.table_schema = $1
+        ORDER BY tc.table_name, tc.constraint_name, kcu.ordinal_position;
     """
     foreign_keys_sql = """
         SELECT
-            tc.table_schema AS source_schema,
             tc.table_name AS source_table,
             kcu.column_name AS source_column,
-            ccu.table_schema AS target_schema,
             ccu.table_name AS target_table,
-            ccu.column_name AS target_column,
-            tc.constraint_name
+            ccu.column_name AS target_column
         FROM information_schema.table_constraints AS tc
         JOIN information_schema.key_column_usage AS kcu
             ON tc.constraint_name = kcu.constraint_name
@@ -256,95 +264,85 @@ async def get_schema() -> dict:
             ON ccu.constraint_name = tc.constraint_name
             AND ccu.table_schema = tc.table_schema
         WHERE tc.constraint_type = 'FOREIGN KEY'
-            AND tc.table_schema NOT IN ('pg_catalog', 'information_schema')
-        ORDER BY tc.table_schema, tc.table_name, tc.constraint_name, kcu.ordinal_position;
+            AND tc.table_schema = $1
+        ORDER BY tc.table_name, kcu.ordinal_position;
     """
 
     try:
         db = await get_db()
-        tables = await db.fetch(tables_sql)
-        columns = await db.fetch(columns_sql)
-        keys = await db.fetch(keys_sql)
-        foreign_keys = await db.fetch(foreign_keys_sql)
+        tables = await db.fetch(tables_sql, clean_schema)
+        columns = await db.fetch(columns_sql, clean_schema)
+        keys = await db.fetch(keys_sql, clean_schema)
+        foreign_keys = await db.fetch(foreign_keys_sql, clean_schema)
     except Exception as exc:
         return _format_db_error(exc, for_query=False)
 
-    schemas: dict[str, dict[str, Any]] = {}
+    table_meta: dict[str, dict[str, Any]] = {}
     for row in tables:
-        schema_name = row["table_schema"]
-        table_name = row["table_name"]
-        schemas.setdefault(schema_name, {"tables": {}})
-        schemas[schema_name]["tables"][table_name] = {
+        table_meta[row["table_name"]] = {
             "type": row["table_type"],
             "columns": [],
-            "primary_keys": [],
-            "unique_constraints": {},
-            "foreign_keys": [],
+            "pk": set(),
+            "unique": set(),
+            "fk": {},
         }
-
-    for row in columns:
-        schema_entry = schemas.get(row["table_schema"])
-        if not schema_entry:
-            continue
-        table_entry = schema_entry["tables"].get(row["table_name"])
-        if not table_entry:
-            continue
-        table_entry["columns"].append(
-            {
-                "name": row["column_name"],
-                "data_type": row["data_type"],
-                "udt_name": row["udt_name"],
-                "nullable": row["is_nullable"] == "YES",
-                "default": row["column_default"],
-            }
-        )
 
     for row in keys:
-        schema_entry = schemas.get(row["table_schema"])
-        if not schema_entry:
-            continue
-        table_entry = schema_entry["tables"].get(row["table_name"])
-        if not table_entry:
+        meta = table_meta.get(row["table_name"])
+        if not meta:
             continue
         if row["constraint_type"] == "PRIMARY KEY":
-            table_entry["primary_keys"].append(row["column_name"])
+            meta["pk"].add(row["column_name"])
         elif row["constraint_type"] == "UNIQUE":
-            cname = row["constraint_name"]
-            table_entry["unique_constraints"].setdefault(cname, []).append(row["column_name"])
+            meta["unique"].add(row["column_name"])
 
-    relationships = []
     for row in foreign_keys:
-        rel = {
-            "from_table": f"{row['source_schema']}.{row['source_table']}",
-            "from_column": row["source_column"],
-            "to_table": f"{row['target_schema']}.{row['target_table']}",
-            "to_column": row["target_column"],
-            "constraint_name": row["constraint_name"],
-        }
-        relationships.append(rel)
+        meta = table_meta.get(row["source_table"])
+        if meta:
+            meta["fk"][row["source_column"]] = f"{row['target_table']}.{row['target_column']}"
 
-        schema_entry = schemas.get(row["source_schema"])
-        if schema_entry:
-            table_entry = schema_entry["tables"].get(row["source_table"])
-            if table_entry:
-                table_entry["foreign_keys"].append(rel)
+    for row in columns:
+        meta = table_meta.get(row["table_name"])
+        if not meta:
+            continue
+        col_name = row["column_name"]
+        parts = [f"{col_name} {_short_type(row['data_type'], row['udt_name'])}"]
+        if col_name in meta["pk"]:
+            parts.append("PK")
+        elif row["is_nullable"] == "NO":
+            parts.append("NOT NULL")
+        if col_name in meta["unique"] and col_name not in meta["pk"]:
+            parts.append("UNIQUE")
+        if col_name in meta["fk"]:
+            parts.append(f"FK->{meta['fk'][col_name]}")
+        meta["columns"].append(" ".join(parts))
 
-    table_count = sum(len(s["tables"]) for s in schemas.values())
+    lines: list[str] = []
+    for table_name, meta in table_meta.items():
+        prefix = "VIEW" if meta["type"] == "VIEW" else "TABLE"
+        cols_str = ", ".join(meta["columns"])
+        lines.append(f"{prefix} {clean_schema}.{table_name} ({cols_str})")
+
+    table_count = len(lines)
+    truncated = table_count > _MAX_SCHEMA_LINES
+    if truncated:
+        lines = lines[:_MAX_SCHEMA_LINES]
+        lines.append(f"... ({table_count - _MAX_SCHEMA_LINES} more tables omitted)")
+
     if table_count == 0:
-        suggestion = "No user tables were found in this database."
+        suggestion = f"No tables found in schema '{clean_schema}'."
     else:
         suggestion = (
-            "Use execute_sql(query=..., name=...) with schema-qualified table names "
+            "Use execute_sql(query=..., name=...) with these table and column names "
             "to query data and save results to the artifact store."
         )
 
     return {
         "status": "ok",
-        "schema_count": len(schemas),
+        "schema_name": clean_schema,
         "table_count": table_count,
-        "schemas": schemas,
-        "relationships": relationships,
-        "message": f"Retrieved schema metadata: {len(schemas)} schema(s), {table_count} table(s)/view(s).",
+        "truncated": truncated,
+        "schema": "\n".join(lines),
         "suggestion": suggestion,
     }
 

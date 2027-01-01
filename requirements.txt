@@ -16,3 +16,5 @@ pydantic-settings
 httpx
 tenacity
 asyncpg
+e2b-code-interpreter
+langfuse
